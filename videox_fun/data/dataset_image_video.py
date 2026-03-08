@@ -267,36 +267,33 @@ class RefConditionVideoDataset(Dataset):
     def __init__(
         self,
         ann_path, data_root=None,
-        video_sample_size=512, video_sample_stride=4, video_sample_n_frames=16,
+        video_sample_size=None, video_sample_stride=4, video_sample_n_frames=16,
+        video_sample_size_h=480, video_sample_size_w=832,
         image_sample_size=512,
         video_repeat=0,
         text_drop_ratio=0.1,
         enable_bucket=False,
-        video_length_drop_start=0.0, 
+        video_length_drop_start=0.0,
         video_length_drop_end=1.0,
         enable_inpaint=False,
         return_file_name=False,
     ):
         # Loading annotations from files
         print(f"loading annotations from {ann_path} ...")
-        if ann_path.endswith('.csv'):
-            with open(ann_path, 'r') as csvfile:
-                dataset = list(csv.DictReader(csvfile))
-        elif ann_path.endswith('.json'):
-            dataset = json.load(open(ann_path))
-    
+        dataset = self._load_annotations(ann_path)
+
         self.data_root = data_root
 
         # It's used to balance num of images and videos.
         if video_repeat > 0:
             self.dataset = []
             for data in dataset:
-                if data.get('type', 'image') != 'video':
+                if data.get('type', 'video') != 'video':
                     self.dataset.append(data)
-                    
+
             for _ in range(video_repeat):
                 for data in dataset:
-                    if data.get('type', 'image') == 'video':
+                    if data.get('type', 'video') == 'video':
                         self.dataset.append(data)
         else:
             self.dataset = dataset
@@ -304,7 +301,6 @@ class RefConditionVideoDataset(Dataset):
 
         self.length = len(self.dataset)
         print(f"data scale: {self.length}")
-        # TODO: enable bucket training
         self.enable_bucket = enable_bucket
         self.text_drop_ratio = text_drop_ratio
         self.enable_inpaint = enable_inpaint
@@ -313,133 +309,190 @@ class RefConditionVideoDataset(Dataset):
         self.video_length_drop_start = video_length_drop_start
         self.video_length_drop_end = video_length_drop_end
 
+        # Handle both video_sample_size (legacy) and video_sample_size_h/w
+        if video_sample_size is not None:
+            if isinstance(video_sample_size, int):
+                video_sample_size_h = video_sample_size
+                video_sample_size_w = video_sample_size
+            else:
+                video_sample_size_h, video_sample_size_w = video_sample_size[0], video_sample_size[1]
+
         # Video params
-        self.video_sample_stride    = video_sample_stride
-        self.video_sample_n_frames  = video_sample_n_frames
-        self.video_sample_size = tuple(video_sample_size) if not isinstance(video_sample_size, int) else (video_sample_size, video_sample_size)
+        self.video_sample_stride = video_sample_stride
+        self.video_sample_n_frames = video_sample_n_frames
+        self.video_sample_size_h = video_sample_size_h
+        self.video_sample_size_w = video_sample_size_w
+        self.video_sample_size = (video_sample_size_h, video_sample_size_w)
         self.video_transforms = transforms.Compose(
             [
-                transforms.Resize(min(self.video_sample_size)),
-                transforms.CenterCrop(self.video_sample_size),
+                transforms.Resize((video_sample_size_h, video_sample_size_w)),
                 transforms.Normalize(mean=[0.5, 0.5, 0.5], std=[0.5, 0.5, 0.5], inplace=True),
             ]
         )
 
         # Image params
-        self.image_sample_size  = tuple(image_sample_size) if not isinstance(image_sample_size, int) else (image_sample_size, image_sample_size)
-        self.image_transforms   = transforms.Compose([
-            transforms.Resize(min(self.image_sample_size)),
-            transforms.CenterCrop(self.image_sample_size),
+        self.image_sample_size = tuple(image_sample_size) if not isinstance(image_sample_size, int) else (image_sample_size, image_sample_size)
+        self.image_transforms = transforms.Compose([
+            transforms.Resize((video_sample_size_h, video_sample_size_w)),
             transforms.ToTensor(),
-            transforms.Normalize([0.5, 0.5, 0.5],[0.5, 0.5, 0.5])
+            transforms.Normalize([0.5, 0.5, 0.5], [0.5, 0.5, 0.5])
         ])
 
-        self.larger_side_of_image_and_video = max(min(self.image_sample_size), min(self.video_sample_size))
+    def _load_annotations(self, ann_path):
+        """Load annotations from a JSON file, a directory of JSON files, or a CSV file."""
+        dataset = []
+
+        if os.path.isdir(ann_path):
+            json_files = sorted(glob.glob(os.path.join(ann_path, '*.json')))
+            print(f"[RefConditionVideoDataset] Found {len(json_files)} JSON files in directory: {ann_path}")
+            for json_file in json_files:
+                try:
+                    with open(json_file, 'r') as f:
+                        data = json.load(f)
+                        if isinstance(data, list):
+                            dataset.extend(data)
+                        else:
+                            dataset.append(data)
+                except Exception as e:
+                    print(f"[WARNING] Failed to load {json_file}: {e}")
+        elif ann_path.endswith('.json'):
+            with open(ann_path, 'r') as f:
+                data = json.load(f)
+                if isinstance(data, list):
+                    dataset.extend(data)
+                else:
+                    dataset.append(data)
+        elif ann_path.endswith('.csv'):
+            with open(ann_path, 'r') as csvfile:
+                dataset = list(csv.DictReader(csvfile))
+        else:
+            raise ValueError(f"Unsupported annotation path: {ann_path}. Must be a JSON file, CSV file, or directory.")
+
+        return dataset
+
+    def _get_full_path(self, path):
+        """Get full file path considering data_root."""
+        if path is None:
+            return None
+        if self.data_root is not None and not os.path.isabs(path):
+            return os.path.join(self.data_root, path)
+        return path
+
+    def _load_video_frames(self, video_path):
+        """Load video frames, resize to target size, and pad/truncate to target frame count."""
+        with VideoReader_contextmanager(video_path, num_threads=2) as video_reader:
+            video_length = len(video_reader)
+            if video_length == 0:
+                raise ValueError(f"Video has 0 frames: {video_path}")
+
+            start_frame = int(video_length * self.video_length_drop_start)
+            end_frame = int(video_length * self.video_length_drop_end)
+            available_frames = end_frame - start_frame
+
+            if available_frames <= 0:
+                available_frames = video_length
+                start_frame = 0
+                end_frame = video_length
+
+            target_frames = self.video_sample_n_frames
+            if available_frames >= target_frames * self.video_sample_stride:
+                batch_index = np.arange(start_frame, start_frame + target_frames * self.video_sample_stride, self.video_sample_stride)
+            elif available_frames >= target_frames:
+                batch_index = np.linspace(start_frame, end_frame - 1, target_frames, dtype=int)
+            else:
+                batch_index = np.arange(start_frame, end_frame, dtype=int)
+
+            try:
+                pixel_values = func_timeout(
+                    VIDEO_READER_TIMEOUT, get_video_reader_batch, args=(video_reader, batch_index)
+                )
+            except FunctionTimedOut:
+                raise ValueError(f"Read video timeout: {video_path}")
+            except Exception as e:
+                raise ValueError(f"Failed to extract frames from video {video_path}: {e}")
+
+        # Resize frames
+        resized_frames = []
+        for frame in pixel_values:
+            resized_f = cv2.resize(frame, (self.video_sample_size_w, self.video_sample_size_h), interpolation=cv2.INTER_LINEAR)
+            resized_frames.append(resized_f)
+        pixel_values = np.array(resized_frames)
+
+        # Pad to target_frames if needed
+        if len(pixel_values) < target_frames:
+            pad_count = target_frames - len(pixel_values)
+            last_frame = pixel_values[-1:, ...]
+            pixel_values = np.concatenate(
+                [pixel_values, np.tile(last_frame, (pad_count, 1, 1, 1))], axis=0
+            )
+
+        return pixel_values
 
     def get_batch(self, idx):
         data_info = self.dataset[idx % len(self.dataset)]
-        
-        if data_info.get('type', 'image')=='video':
-            video_id, text = data_info['file_path'], data_info['text']
 
-            if self.data_root is None:
-                video_dir = video_id
-            else:
-                video_dir = os.path.join(self.data_root, video_id)
+        # Support both old format (file_path/text) and new format (gt_video/input_video/ref_img/prompt)
+        gt_video_path = self._get_full_path(
+            data_info.get('gt_video') or data_info.get('file_path')
+        )
+        input_video_path = self._get_full_path(data_info.get('input_video'))
+        ref_img_path = self._get_full_path(data_info.get('ref_img'))
+        text = data_info.get('prompt') or data_info.get('text', '')
 
-            with VideoReader_contextmanager(video_dir, num_threads=2) as video_reader:
-                min_sample_n_frames = min(
-                    self.video_sample_n_frames, 
-                    int(len(video_reader) * (self.video_length_drop_end - self.video_length_drop_start) // self.video_sample_stride)
-                )
-                if min_sample_n_frames == 0:
-                    raise ValueError(f"No Frames in video.")
+        if gt_video_path is None:
+            raise ValueError(f"No video path found in annotation: {data_info}")
 
-                video_length = int(self.video_length_drop_end * len(video_reader))
-                clip_length = min(video_length, (min_sample_n_frames - 1) * self.video_sample_stride + 1)
-                start_idx   = random.randint(int(self.video_length_drop_start * video_length), video_length - clip_length) if video_length != clip_length else 0
-                batch_index = np.linspace(start_idx, start_idx + clip_length - 1, min_sample_n_frames, dtype=int)
+        # Load ground truth video frames
+        pixel_values_np = self._load_video_frames(gt_video_path)
+        pixel_values = torch.from_numpy(pixel_values_np).permute(0, 3, 1, 2).contiguous()
+        pixel_values = pixel_values / 255.
+        pixel_values = self.video_transforms(pixel_values)
 
-                try:
-                    sample_args = (video_reader, batch_index)
-                    pixel_values = func_timeout(
-                        VIDEO_READER_TIMEOUT, get_video_reader_batch, args=sample_args
-                    )
-                    resized_frames = []
-                    for i in range(len(pixel_values)):
-                        frame = pixel_values[i]
-                        resized_frame = resize_frame(frame, self.larger_side_of_image_and_video)
-                        resized_frames.append(resized_frame)
-                    pixel_values = np.array(resized_frames)
-                except FunctionTimedOut:
-                    raise ValueError(f"Read {idx} timeout.")
-                except Exception as e:
-                    raise ValueError(f"Failed to extract frames from video. Error is {e}.")
-
-                if not self.enable_bucket:
-                    pixel_values = torch.from_numpy(pixel_values).permute(0, 3, 1, 2).contiguous()
-                    pixel_values = pixel_values / 255.
-                    del video_reader
-                else:
-                    pixel_values = pixel_values
-
-                if not self.enable_bucket:
-                    pixel_values = self.video_transforms(pixel_values)
-                
-                # Random use no text generation
-                if random.random() < self.text_drop_ratio:
-                    text = ''
-            return pixel_values, text, 'video', video_dir
+        # Load condition video (input_video), falling back to zeros if unavailable
+        if input_video_path is not None and os.path.exists(input_video_path):
+            condition_np = self._load_video_frames(input_video_path)
+            condition_video = torch.from_numpy(condition_np).permute(0, 3, 1, 2).contiguous()
+            condition_video = condition_video / 255.
+            condition_video = self.video_transforms(condition_video)
         else:
-            image_path, text = data_info['file_path'], data_info['text']
-            if self.data_root is not None:
-                image_path = os.path.join(self.data_root, image_path)
-            image = Image.open(image_path).convert('RGB')
-            if not self.enable_bucket:
-                image = self.image_transforms(image).unsqueeze(0)
-            else:
-                image = np.expand_dims(np.array(image), 0)
-            if random.random() < self.text_drop_ratio:
-                text = ''
-            return image, text, 'image', image_path
+            condition_video = torch.zeros_like(pixel_values)
+
+        # Load reference image, repeating to video length; falling back to zeros if unavailable
+        if ref_img_path is not None and os.path.exists(ref_img_path):
+            ref_img = Image.open(ref_img_path).convert('RGB')
+            ref_img_tensor = self.image_transforms(ref_img)  # (C, H, W)
+            reference_image = ref_img_tensor.unsqueeze(0).repeat(self.video_sample_n_frames, 1, 1, 1)  # (F, C, H, W)
+        else:
+            reference_image = torch.zeros_like(pixel_values)
+
+        # Random text drop for classifier-free guidance
+        if random.random() < self.text_drop_ratio:
+            text = ''
+
+        return pixel_values, condition_video, reference_image, text, gt_video_path
 
     def __len__(self):
         return self.length
 
     def __getitem__(self, idx):
-        data_info = self.dataset[idx % len(self.dataset)]
-        data_type = data_info.get('type', 'image')
         while True:
             sample = {}
             try:
-                data_info_local = self.dataset[idx % len(self.dataset)]
-                data_type_local = data_info_local.get('type', 'image')
-                if data_type_local != data_type:
-                    raise ValueError("data_type_local != data_type")
-
-                pixel_values, name, data_type, file_path = self.get_batch(idx)
+                pixel_values, condition_video, reference_image, text, file_path = self.get_batch(idx)
                 sample["pixel_values"] = pixel_values
-                sample["text"] = name
-                sample["data_type"] = data_type
+                sample["condition_video"] = condition_video
+                sample["reference_image"] = reference_image
+                sample["text"] = text
+                sample["data_type"] = 'video'
                 sample["idx"] = idx
                 if self.return_file_name:
                     sample["file_name"] = os.path.basename(file_path)
-                
+
                 if len(sample) > 0:
                     break
             except Exception as e:
                 print(e, self.dataset[idx % len(self.dataset)])
-                idx = random.randint(0, self.length-1)
-
-        if self.enable_inpaint and not self.enable_bucket:
-            mask = get_random_mask(pixel_values.size())
-            mask_pixel_values = pixel_values * (1 - mask) + torch.ones_like(pixel_values) * -1 * mask
-            sample["mask_pixel_values"] = mask_pixel_values
-            sample["mask"] = mask
-
-            clip_pixel_values = sample["pixel_values"][0].permute(1, 2, 0).contiguous()
-            clip_pixel_values = (clip_pixel_values * 0.5 + 0.5) * 255
-            sample["clip_pixel_values"] = clip_pixel_values
+                idx = random.randint(0, self.length - 1)
 
         return sample
 
